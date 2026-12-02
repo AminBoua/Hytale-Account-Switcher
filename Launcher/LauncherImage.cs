@@ -30,13 +30,10 @@ internal static class LauncherImage
         _ = Patch(official.Bytes, ProbePort, ProbeCapability);
     }
 
-    internal static void RequireIdle()
-    {
+    internal static void RequireLauncherIdle() =>
         RequireStopped("hytale-launcher", "Close the Hytale launcher before starting the account addon.");
-        RequireNoGame();
-    }
 
-    internal static void RequireNoGame() => RequireStopped("HytaleClient", "Close the game before switching accounts.");
+    internal static void RequireNoGame() => RequireStopped("HytaleClient", "Close the game before continuing this operation.");
 
     private static void RequireStopped(string name, string message)
     {
@@ -53,7 +50,7 @@ internal static class LauncherImage
 
     internal static async Task<PreparedImage> PrepareAsync(string accountsRoot, int port, string capability)
     {
-        RequireIdle();
+        RequireLauncherIdle();
         using var accounts = new WindowsFiles.DirectoryPin(accountsRoot, forMutation: true);
         var official = await ReadOfficialAsync();
         var selected = official;
@@ -73,7 +70,7 @@ internal static class LauncherImage
         }
 
         var bytes = Patch(selected.Bytes, port, capability);
-        RequireIdle();
+        RequireLauncherIdle();
         var run = Path.Combine(accountsRoot, "run-" + Guid.NewGuid().ToString("N"));
         var executable = Path.Combine(run, Executable);
         var start = new ProcessStartInfo(executable) { UseShellExecute = false, WorkingDirectory = run };

@@ -14,7 +14,7 @@ Add and switch Hytale accounts in the existing launcher window. The addon keeps 
 6. Approve the Windows setup prompt.
 7. Use the existing Hytale Launcher entry.
 
-After sign-in, open the profile dropdown. Select **Add account** to open Hytale sign-in in your default browser. Use **Cancel login** to return to the previous account. Select a saved account to switch in the same launcher window. Close the game before changing accounts.
+After sign-in, open the profile dropdown. Select **Add account** to open Hytale sign-in in your default browser. Use **Cancel login** to return to the previous account. Select a saved account to switch in the same launcher window while Hytale runs. Select **Play** to start a game with that account. Close the game before adding an account or logging out.
 
 Use Logout in the Hytale settings. The addon tries another saved session after Hytale confirms logout. Hytale shows its sign-in screen when no usable account remains.
 
