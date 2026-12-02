@@ -1,6 +1,9 @@
 # Hytale Account Switcher
 
-Add and switch Hytale accounts in the existing launcher window. The addon keeps the existing Hytale Launcher shortcuts and Windows search entry. Hytale controls sign-in, logout, and Play.
+- **Account switching.** Switch between saved accounts in the same launcher window without a browser login.
+- **Multi-instance play.** Keep one Hytale game running and start a second game with a different saved account.
+
+Open the launcher from your usual shortcut or Windows search. Hytale controls sign-in, logout, and Play.
 
 ![Switching between two saved accounts in the Hytale Launcher](https://yourimageshare.com/ib/RlQVH8vG2F.gif)
 
@@ -14,9 +17,18 @@ Add and switch Hytale accounts in the existing launcher window. The addon keeps 
 6. Approve the Windows setup prompt.
 7. Use the existing Hytale Launcher entry.
 
-After sign-in, open the profile dropdown. Select **Add account** to open Hytale sign-in in your default browser. Use **Cancel login** to return to the previous account. Select a saved account to switch in the same launcher window while Hytale runs. Select **Play** to start a game with that account. Close the game before adding an account or logging out.
+After sign-in, open the profile dropdown. Select **Add account** to open Hytale sign-in in your default browser. Use **Cancel login** to return to the previous account. Close the game before adding an account or logging out.
 
 Use Logout in the Hytale settings. The addon tries another saved session after Hytale confirms logout. Hytale shows its sign-in screen when no usable account remains.
+
+### Run two Hytale instances
+
+1. Select the first saved account and choose **Play**.
+2. Keep the first game open. Reopen the launcher from your usual shortcut if it closed.
+3. Select a different saved account from the profile dropdown.
+4. Choose **Play** again to start the second game.
+
+Both games can stay open, each using the account it started with.
 
 ## Upgrade and remove
 
