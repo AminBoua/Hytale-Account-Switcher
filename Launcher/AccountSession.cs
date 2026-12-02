@@ -22,7 +22,7 @@ internal sealed class AccountSession(AccountStorage storage)
     {
         try
         {
-            LauncherImage.RequireIdle();
+            LauncherImage.RequireLauncherIdle();
             while (await RunImage()) { }
             return 0;
         }
@@ -48,7 +48,7 @@ internal sealed class AccountSession(AccountStorage storage)
                 imageLease = WindowsFiles.Open(image.Start.FileName);
                 if (LauncherImage.HashFile(image.Start.FileName) != image.Hash)
                     throw new IOException("The prepared Hytale executable changed before launch.");
-                LauncherImage.RequireIdle();
+                LauncherImage.RequireLauncherIdle();
                 lock (gate)
                 {
                     closing = false;
@@ -410,6 +410,7 @@ internal sealed class AccountSession(AccountStorage storage)
     private Task BeginAdd(NativeStore previous)
     {
         RequireOwner();
+        LauncherImage.RequireNoGame();
         storage.Capture(previous);
         login = storage.CreatePending();
         verified = false;
@@ -491,6 +492,7 @@ internal sealed class AccountSession(AccountStorage storage)
     private async Task Logout(NativeStore target)
     {
         RequireOwner();
+        LauncherImage.RequireNoGame();
         verified = false;
         holdLogin = true;
         message = "Logging out " + target.Label + "…";
@@ -648,7 +650,6 @@ internal sealed class AccountSession(AccountStorage storage)
                 throw new IOException("Another Hytale launcher is open.");
         }
         finally { foreach (var process in processes) process.Dispose(); }
-        LauncherImage.RequireNoGame();
     }
 
     private bool HasSnapshot(NativeStore store) => WindowsFiles.FileExists(Path.Combine(storage.Folder(store.Folder), "AppData", "Hytale", "account.dat"));
