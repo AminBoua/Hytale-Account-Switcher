@@ -1,6 +1,16 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+if (process.argv.length === 2) {
+  const { spawnSync } = require('node:child_process');
+  for (const mode of ['legacy', 'v3', 'v3-import-failed', 'v3-exports-failed', 'v3-dispatcher-failed']) {
+    const result = spawnSync(process.execPath, ['--experimental-vm-modules', __filename, mode], { stdio: 'inherit' });
+    if (result.status !== 0) process.exit(result.status ?? 1);
+  }
+  process.exit(0);
+}
+const mode = process.argv[2], v3 = mode.startsWith('v3');
+const imports = [], nativeIds = [];
 let tick, nativeLogouts = 0, generated = 0, requestId = 0, failLogin = false, userLoads = 0;
 const calls = [], created = [], browserUrls = [], events = {}, nativeActions = [];
 const deliveryFailures = new Map(), delivered = [];
@@ -68,12 +78,22 @@ const window = {
   } }, user: { Service: { GetUserProfile: async () => nativeProfile } } },
   runtime: { BrowserOpenURL: url => browserUrls.push(url), EventsOn: (name, fn) => { events[name] = fn; }, EventsEmit: name => { reloads++; events[name]?.(); } }
 };
+const legacyGo = window.go, legacyRuntime = window.runtime;
+if (v3) {
+  delete window.go; delete window.runtime;
+  window._wails = { dispatchWailsEvent: event => {
+    assert.deepEqual(JSON.parse(JSON.stringify(event)), { name: 'reload', data: [] }, 'v3 reload uses the existing native event object');
+    legacyRuntime.EventsEmit(event.name);
+  } };
+  if (mode === 'v3-dispatcher-failed') delete window._wails;
+}
 // shortcut: only the selectors/events used here are modeled; extend when production needs more DOM APIs.
 function element(className = '') {
   return { className, dataset: {}, children: [], handlers: {}, attrs: {},
     get attributes() { return Object.keys(this.attrs).map(name => ({ name })); },
     append(child) { child.parent = this; this.children.push(child); },
     setAttribute(name, value) { this.attrs[name] = value; },
+    hasAttribute(name) { return Object.hasOwn(this.attrs, name); },
     toggleAttribute(name, enabled) { if (enabled) this.attrs[name] = ''; else delete this.attrs[name]; },
     addEventListener(name, fn, capture = false) { this.handlers[name] = { fn, capture }; },
     remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; },
@@ -98,6 +118,7 @@ function element(className = '') {
 }
 const document = element(), body = element(), login = element('login__container'), app = element();
 document.documentElement = element(); document.append(document.documentElement);
+if (v3) document.documentElement.setAttribute('data-v3', '');
 document.body = body; document.documentElement.append(body); body.append(login); body.append(app);
 app.id = 'app'; app.__vue_app__ = { config: { globalProperties: { $pinia: { _s: new Map() } } } };
 const nativeScript = element(); nativeScript.src = 'http://wails.localhost/assets/index-renamed.js'; body.append(nativeScript);
@@ -202,9 +223,41 @@ vm.runInNewContext(source, {
       return next;
     } };
   }
-}, { importModuleDynamically: async asset => { throw Error('Unavailable frontend import: ' + asset + '; mounted asset: ' + nativeScript.src); } });
+}, { importModuleDynamically: async asset => {
+  imports.push(asset);
+  assert.equal(asset, 'http://wails.localhost/assets/_plugin-vue_export-helper-DV7EPh4D.js', 'helper import stays on the native origin');
+  if (mode === 'v3-import-failed') throw Error('helper unavailable');
+  const methods = new Map([
+    [3368857785, legacyGo.account.Service.CheckNetworkMode], [1620947387, legacyGo.account.Service.GenerateOauthURL],
+    [610529274, legacyGo.account.Service.HasValidSession], [1936072634, legacyGo.account.Service.IsUserLoggedIn],
+    [2849768493, legacyGo.account.Service.LogoutUser], [3574846720, legacyGo.user.Service.GetUserProfile]
+  ]);
+  const module = new vm.SyntheticModule(['w', 'v', 'u'], function () {
+    this.setExport('w', (...args) => {
+      const id = args.shift(); nativeIds.push(id);
+      assert(methods.has(id), 'only verified native method IDs may be called');
+      return methods.get(id)(...args);
+    });
+    this.setExport('v', legacyRuntime.EventsOn);
+    this.setExport('u', mode === 'v3-exports-failed' ? undefined : legacyRuntime.BrowserOpenURL);
+  });
+  await module.link(() => { throw Error('unexpected helper dependency'); });
+  await module.evaluate();
+  return module;
+} });
 (async () => {
   await new Promise(setImmediate); // Allow the initial asynchronous poll to finish.
+  if (mode.endsWith('-failed')) {
+    assert.equal(imports.length, 1);
+    assert.equal(tick, undefined, 'failed v3 bootstrap never polls or enables account readiness');
+    assert.equal(document.documentElement.hasAttribute('data-account-ready'), false, 'failed v3 bootstrap retains the static Play gate');
+    assert(playBlocked(), 'failed v3 bootstrap also stops native Play propagation');
+    assert.equal(calls.length + nativeActions.length + nativeIds.length + browserUrls.length, 0, 'failed v3 bootstrap starts no native or helper work');
+    completed = true;
+    console.log('PASS ' + mode + ' keeps Play gated');
+    return;
+  }
+  assert.equal(imports.length, v3 ? 1 : 0, 'legacy uses its globals and v3 reuses exactly one helper');
   assert.equal(calls.length, 0, 'run received first waits for Pinia without acknowledging a result');
   assert.equal(nativeActions.length, 0, 'waiting for Pinia does not start native tasks');
   assert(playBlocked(), 'Play stays blocked while the user store is unavailable');
@@ -990,5 +1043,8 @@ vm.runInNewContext(source, {
     await immediateUpdate();
   }
   console.log('PASS a failed browser request retries report delivery only and stays fenced until recovery');
+  if (v3) assert.deepEqual([...new Set(nativeIds)].sort(), [3368857785, 1620947387, 610529274, 1936072634, 2849768493, 3574846720].sort(),
+    'v3 scenarios exercise every verified native binding without legacy globals');
+  console.log('PASS native account scenarios (' + mode + ')');
   completed = true;
 })().catch(error => { console.error(error); process.exitCode = 1; });
