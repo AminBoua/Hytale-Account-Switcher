@@ -159,6 +159,28 @@ internal static class LauncherImageChecks
         if (!condition) throw new Exception(detail);
     }
 
+    // Opt-in static regression on separately obtained official images; never launch or redistribute them.
+    internal static void VerifiedImage(string path)
+    {
+        var original = File.ReadAllBytes(path);
+        var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original));
+        var v3 = hash == "50EDEE4EC1463179E2496FFFF38B42EFFA76CEB5F91FF152773BDE82BF77605E";
+        Check(v3 || hash == "C1A18F1F73B3A09DC6F403D258698574FF88653C0559EA0F6A23C90065779DD3", "Expected a verified official regression image");
+        var patched = LauncherImage.Patch(original, 65535, Capability);
+        var text = Encoding.Latin1.GetString(patched);
+        Check(patched.Length == original.Length && text.Contains(PlayGate) &&
+            text.Contains(Bootstrap.Replace("49152", "65535")), "Official image retains its size and receives the gated bootstrap");
+        Check(text.Contains("<html data-v3 lang=\"en\">") == v3, "Only the verified v3 image selects the v3 bridge and retains its language");
+        var changed = (byte[])original.Clone();
+        changed[^1] ^= 1;
+        if (v3)
+        {
+            try { LauncherImage.Patch(changed, 49152, Capability); throw new Exception("Unknown v3 image was accepted"); }
+            catch (IOException error) { Check(error.Message == "Updated launcher frontend account interface changed.", "Unknown v3 image fails closed"); }
+        }
+        Console.WriteLine("PASS static official image " + hash + (v3 ? " (Wails v3)" : " (legacy)"));
+    }
+
     private static async Task CheckPrivateImage()
     {
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
