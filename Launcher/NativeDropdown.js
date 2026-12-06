@@ -1,6 +1,7 @@
-(() => {
+(async () => {
   if (location.origin !== 'http://wails.localhost' || window.__nativeAccounts) return;
   window.__nativeAccounts = true;
+  let api = window;
   const style = document.createElement('style');
   style.textContent = '.launch-game__profile-dropdown .hy-dropdown__list > :not([data-native-store]) { display:none !important; }';
   style.textContent += `
@@ -161,9 +162,9 @@
       const deadline = Date.now() + 6000;
       const native = action => invoke(action, current, deadline);
       const loadUser = () => invoke(() => user.load(), current, deadline, true);
-      if (!listening && window.runtime?.EventsOn) {
+      if (!listening && api.runtime?.EventsOn) {
         for (const event of ['reload', 'profile_changed'])
-          window.runtime.EventsOn(event, () => {
+          api.runtime.EventsOn(event, () => {
             if (pending !== 'cancel' && state?.login && loginOpened === state.login && loginFailure?.request !== state.login) { loginCompleted = loginOpened; reported = ''; wake(); }
             else if (!pending && state?.readyRequest && !state.login && !state.profile && !state.holdLogin) {
               readinessEvent = state.readyRequest;
@@ -184,13 +185,13 @@
           try {
             if (!['stop', 'load', 'run', 'clear'].includes(operation)) throw new Error('Invalid native operation.');
             // Signed-out UI refresh must not start authenticated background tasks.
-            if (operation !== 'run' || await native(() => window.go.account.Service.IsUserLoggedIn()))
-              await native(() => window.go.account.Service.CheckNetworkMode(operation === 'clear', 'hya:' +
+            if (operation !== 'run' || await native(() => api.go.account.Service.IsUserLoggedIn()))
+              await native(() => api.go.account.Service.CheckNetworkMode(operation === 'clear', 'hya:' +
                 (operation === 'run' ? 'run!' : operation === 'clear' ? 'stop' : operation)));
             if (operation !== 'stop') {
-              if (operation === 'load' && !await native(() => window.go.account.Service.HasValidSession())) throw new Error('Saved native session is signed out.');
-              loggedIn = await native(() => window.go.account.Service.IsUserLoggedIn());
-              if (loggedIn) profile = await native(() => window.go.user.Service.GetUserProfile());
+              if (operation === 'load' && !await native(() => api.go.account.Service.HasValidSession())) throw new Error('Saved native session is signed out.');
+              loggedIn = await native(() => api.go.account.Service.IsUserLoggedIn());
+              if (loggedIn) profile = await native(() => api.go.user.Service.GetUserProfile());
               if (operation === 'run') {
                 await loadUser();
               }
@@ -207,7 +208,7 @@
         if (!await confirmCurrent()) return;
         if (state.session.operation === 'run' && sessionResult.success && sessionReloaded !== sessionRequest) {
           uncertain = false; reported = ''; sessionReloaded = sessionRequest;
-          window.runtime.EventsEmit('reload');
+          api.runtime.EventsEmit('reload');
         }
         await request('command', sessionResult);
         return;
@@ -216,7 +217,7 @@
         if (!logoutResult) {
           logoutResult = { action: 'logout-result', request: state.logout, success: null };
           try {
-            await native(() => window.go.account.Service.LogoutUser());
+            await native(() => api.go.account.Service.LogoutUser());
           } catch (error) {
             if (error === withdrawn) return;
             if (error !== timeout) logoutResult.success = false;
@@ -224,7 +225,7 @@
         }
         if (logoutResult.success === null) {
           try {
-            if (await native(() => window.go.account.Service.IsUserLoggedIn()) === false) logoutResult.success = true;
+            if (await native(() => api.go.account.Service.IsUserLoggedIn()) === false) logoutResult.success = true;
           } catch { /* Retry confirmation, never an already completed logout. */ }
         }
         if (await confirmCurrent()) await request('command', logoutResult);
@@ -242,13 +243,13 @@
       if (loginRequest && !loginFailure && loginOpened !== loginRequest) {
         loginCompleted = '';
         try {
-          const authorization = new URL(await native(() => window.go.account.Service.GenerateOauthURL()));
+          const authorization = new URL(await native(() => api.go.account.Service.GenerateOauthURL()));
           if (!await confirmCurrent()) return;
           if (authorization.origin !== 'https://oauth.accounts.hytale.com' || authorization.username || authorization.password)
             throw new Error('Invalid native login URL.');
           authorization.searchParams.set('prompt', 'login');
           loginOpened = loginRequest;
-          await native(() => window.runtime.BrowserOpenURL(authorization.href));
+          await native(() => api.runtime.BrowserOpenURL(authorization.href));
         } catch {
           if (!current()) return;
           loginFailure = { request: loginRequest, reported: false };
@@ -283,9 +284,9 @@
           (!readyRequest || !state.busy || state.holdLogin || loginRequest) &&
           (!loginRequest || loginCompleted === loginRequest) && reported !== identity && (profile || (loginSince && Date.now() - loginSince >= 3000))) {
         if (readyRequest && !loginRequest) {
-          const loggedIn = await native(() => window.go.account.Service.IsUserLoggedIn());
+          const loggedIn = await native(() => api.go.account.Service.IsUserLoggedIn());
           if (loggedIn !== !!profile) return;
-          if (loggedIn && (await native(() => window.go.user.Service.GetUserProfile()))?.uuid !== profile) return;
+          if (loggedIn && (await native(() => api.go.user.Service.GetUserProfile()))?.uuid !== profile) return;
           if (!await confirmCurrent()) return;
         }
         await request('command', { action: 'ready', profile: profile ?? null, username: user.getUserProfile?.username ?? null,
@@ -307,6 +308,25 @@
         fastUpdate = setTimeout(update, Math.max(25, signInRetryAt - Date.now()));
       }
     }
+  }
+  if (document.documentElement?.hasAttribute('data-v3')) {
+    try {
+      // Reuse the launcher's active runtime; importing /wails/runtime.js would replace its event dispatcher.
+      const { w: byID, v: on, u: openURL } = await import(location.origin + '/assets/_plugin-vue_export-helper-DV7EPh4D.js');
+      if (typeof byID !== 'function' || typeof on !== 'function' || typeof openURL !== 'function' ||
+          typeof window._wails?.dispatchWailsEvent !== 'function') return;
+      api = {
+        go: { account: { Service: {
+          CheckNetworkMode: (...args) => byID(3368857785, ...args),
+          GenerateOauthURL: () => byID(1620947387),
+          HasValidSession: () => byID(610529274),
+          IsUserLoggedIn: () => byID(1936072634),
+          LogoutUser: () => byID(2849768493)
+        } }, user: { Service: { GetUserProfile: () => byID(3574846720) } } },
+        runtime: { EventsOn: on, BrowserOpenURL: openURL,
+          EventsEmit: name => window._wails.dispatchWailsEvent({ name, data: [] }) }
+      };
+    } catch { return; /* Keep Play gated if this exact build's shared runtime cannot load. */ }
   }
   new MutationObserver(refresh).observe(document.body, { childList: true, subtree: true });
   setInterval(update, 1000); void update();

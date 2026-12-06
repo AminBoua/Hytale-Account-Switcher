@@ -219,9 +219,13 @@ internal static class LauncherImage
             capability.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
             throw new IOException("Invalid bridge bootstrap.");
         var text = Encoding.Latin1.GetString(original);
-        foreach (var hook in new[] { "window.go.account.Service.CheckNetworkMode", "window.go.account.Service.GenerateOauthURL",
-            "window.go.account.Service.IsUserLoggedIn", "window.go.account.Service.LogoutUser", "window.go.account.Service.HasValidSession",
-            "launch-game__profile-dropdown", "hy-dropdown__list", "login__container", "settings__action-button", "getUserProfile",
+        // This build removed the legacy globals; its shared frontend helper exports are verified against these exact bytes.
+        var v3 = Hash(original) == "50edee4ec1463179e2496ffff38b42effa76ceb5f91ff152773bde82bf77605e";
+        if (!v3)
+            foreach (var hook in new[] { "window.go.account.Service.CheckNetworkMode", "window.go.account.Service.GenerateOauthURL",
+                "window.go.account.Service.IsUserLoggedIn", "window.go.account.Service.LogoutUser", "window.go.account.Service.HasValidSession" })
+                if (!text.Contains(hook, StringComparison.Ordinal)) throw new IOException("Updated launcher frontend account interface changed.");
+        foreach (var hook in new[] { "launch-game__profile-dropdown", "hy-dropdown__list", "login__container", "settings__action-button", "getUserProfile",
             "launch-game__play-hytale", "hybutton-split__main" })
             if (!text.Contains(hook, StringComparison.Ordinal)) throw new IOException("Updated launcher frontend account interface changed.");
         const string title = "<title>Hytale Launcher</title>";
@@ -234,6 +238,7 @@ internal static class LauncherImage
         // Keep the native asset references and reuse space occupied by preload hints and whitespace.
         var html = Regex.Replace(text[start..end], "<link\\b[^>]*rel=\"modulepreload\"[^>]*>", "", RegexOptions.CultureInvariant);
         html = Regex.Replace(html, @">\s+<", "><", RegexOptions.CultureInvariant);
+        if (v3) html = html.Insert("<html".Length, " data-v3");
         const string openHead = "<head>";
         const string closeBody = "</body>";
         var headStart = html.IndexOf(openHead, StringComparison.Ordinal);
