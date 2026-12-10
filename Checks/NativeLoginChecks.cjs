@@ -99,6 +99,7 @@ function element(className = '') {
     remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); this.parent = null; },
     matches(selector) {
       if (selector === '[data-native-store]') return Object.hasOwn(this.dataset, 'nativeStore');
+      if (selector === '[data-native-logout]') return Object.hasOwn(this.dataset, 'nativeLogout');
       if (selector.startsWith('#')) return this.id === selector.slice(1);
       assert(selector.startsWith('.') && !selector.includes(' '), 'unsupported fixture selector: ' + selector);
       return this.className.split(' ').includes(selector.slice(1));
@@ -124,6 +125,7 @@ app.id = 'app'; app.__vue_app__ = { config: { globalProperties: { $pinia: { _s: 
 const nativeScript = element(); nativeScript.src = 'http://wails.localhost/assets/index-renamed.js'; body.append(nativeScript);
 document.currentScript = { src: 'http://127.0.0.1:1234/cap/ui.js' };
 document.createElement = tag => { created.push(tag); return element(); };
+document.createElementNS = (ns, tag) => { created.push(tag); const node = element(); node.ns = ns; return node; };
 const dropdown = element('launch-game__profile-dropdown'), list = element('hy-dropdown__list');
 const nativeRow = element('hy-dropdown__item'); nativeRow.setAttribute('data-v-native', ''); list.append(nativeRow); dropdown.append(list);
 const play = element('launch-game__play-hytale'), playButton = element('hybutton-split__main'), playLabel = element();
@@ -335,6 +337,26 @@ vm.runInNewContext(source, {
   assert.deepEqual(calls.at(-1), { action: 'select', store: 'accountA' }, 'Space selects the saved account');
   dispatch(rows()[0], 'keydown', 'Enter'); await new Promise(setImmediate);
   assert.deepEqual(calls.at(-1), { action: 'select', store: 'accountB' }, 'Enter selects the correct saved account');
+  {
+    const savedRows = rows().slice(0, -1);
+    assert.equal(actionRow().querySelector('[data-native-logout]'), null, 'Add row renders no logout icon');
+    for (const row of savedRows) {
+      const btn = row.querySelector('[data-native-logout]');
+      assert(btn && btn.type === 'button' && btn.dataset.nativeLogout === row.dataset.nativeStore, 'each saved account row renders a logout button');
+      assert.equal(btn.attrs['aria-label'], 'Logout ' + row.children[0].textContent);
+      assert.equal(btn.disabled, false); assert.equal(btn.tabIndex, 0);
+      const svg = btn.children[0];
+      assert(svg && svg.ns === 'http://www.w3.org/2000/svg' && svg.attrs.viewBox === '0 0 24 24' && svg.children.length === 3,
+        'logout button renders an inline SVG vector icon');
+    }
+    const beforeLogoutClicks = calls.length;
+    dispatch(savedRows[1].querySelector('[data-native-logout]')); await new Promise(setImmediate);
+    assert.deepEqual(calls.slice(beforeLogoutClicks), [{ action: 'logout', store: 'accountA' }],
+      'clicking an inactive row logout icon requests logout without selecting that row');
+    dispatch(savedRows[0].querySelector('[data-native-logout]'), 'keydown', 'Enter'); await new Promise(setImmediate);
+    assert.deepEqual(calls.at(-1), { action: 'logout', store: 'accountB' },
+      'keyboard activation on the active row logout icon requests logout without selecting');
+  }
   const beforeAdd = calls.length;
   let releaseState;
   stateGate = new Promise(resolve => { releaseState = resolve; });
