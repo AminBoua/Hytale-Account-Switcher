@@ -6,6 +6,14 @@
   style.textContent = '.launch-game__profile-dropdown .hy-dropdown__list > :not([data-native-store]) { display:none !important; }';
   style.textContent += `
     html:not([data-account-ready]) .login__container, html[data-account-transition] .login__container { visibility:hidden !important; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] { flex-direction:row; align-items:center; justify-content:space-between; gap:8px; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] > span { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout] { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; width:22px; height:22px; padding:0; margin:-2px -4px -2px 0; border:0; border-radius:2px; background:transparent; color:#8b949f; cursor:pointer; opacity:.72; transition:color .15s, background-color .15s, opacity .15s; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store]:hover [data-native-logout], .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:focus-visible { opacity:1; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:hover:not(:disabled), .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:focus-visible:not(:disabled) { color:#d2d9e2; background-color:#78a1ff26; outline:none; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:active:not(:disabled) { background-color:#4e59774d; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:disabled { opacity:.3; cursor:not-allowed; }
+    .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout] svg { width:14px; height:14px; display:block; pointer-events:none; }
   `;
   (document.head ?? document.body).append(style);
   const url = new URL(document.currentScript.src);
@@ -67,7 +75,7 @@
   function unavailable(action) {
     if (action === 'cancel') return !state?.login;
     return !state || state.busy || state.login ||
-      (action === 'add' && (!state.profile || state.holdLogin || state.signInRecovery));
+      ((action === 'add' || action === 'logout') && (!state.profile || state.holdLogin || state.signInRecovery));
   }
   async function command(action, store) {
     if (pending || unavailable(action)) return;
@@ -121,6 +129,28 @@
       item.setAttribute('aria-disabled', String(disabled)); item.tabIndex = disabled ? -1 : 0;
       item.title = state.message;
       const text = document.createElement('span'); text.textContent = label; item.append(text);
+      if (action === 'select') {
+        const logout = document.createElement('button');
+        logout.type = 'button'; logout.dataset.nativeLogout = id;
+        const logoutDisabled = !!unavailable('logout');
+        logout.disabled = logoutDisabled; logout.setAttribute('aria-disabled', String(logoutDisabled));
+        logout.setAttribute('aria-label', 'Logout ' + label); logout.title = 'Logout ' + label;
+        logout.tabIndex = logoutDisabled ? -1 : 0;
+        const ns = 'http://www.w3.org/2000/svg';
+        const icon = document.createElementNS(ns, 'svg');
+        icon.setAttribute('viewBox', '0 0 24 24'); icon.setAttribute('fill', 'none');
+        icon.setAttribute('stroke', 'currentColor'); icon.setAttribute('stroke-width', '2');
+        icon.setAttribute('stroke-linecap', 'round'); icon.setAttribute('stroke-linejoin', 'round');
+        icon.setAttribute('aria-hidden', 'true');
+        for (const d of ['M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4', 'M16 17l5-5-5-5', 'M21 12H9']) {
+          const path = document.createElementNS(ns, 'path'); path.setAttribute('d', d); icon.append(path);
+        }
+        logout.append(icon);
+        const signOut = event => { event.preventDefault(); event.stopPropagation(); void command('logout', id); };
+        logout.addEventListener('click', signOut);
+        logout.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') signOut(event); });
+        item.append(logout);
+      }
       const activate = event => { event.preventDefault(); event.stopPropagation(); void command(action, id); };
       item.addEventListener('click', activate);
       item.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') activate(event); });

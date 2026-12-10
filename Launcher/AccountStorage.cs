@@ -159,6 +159,17 @@ public sealed class AccountStorage
         catch { Catalog.Stores[at] = previous; Catalog.Selected = selected; throw; }
     }
 
+    public void ClearSnapshot(NativeStore store)
+    {
+        if (Find(store.Folder) < 0) throw new IOException("Unknown native account.");
+        if (Compare.Equals(Catalog.Active, store.Folder))
+            throw new IOException("Cannot clear the active native account snapshot.");
+        var destination = Snapshot(store);
+        if (!WindowsFiles.DirectoryExists(destination)) return;
+        using var snapshot = new WindowsFiles.DirectoryPin(destination, forMutation: true);
+        WindowsFiles.Delete(Path.Combine(destination, SessionName));
+    }
+
     public void Capture(NativeStore store, bool requireSession = true)
     {
         if (!IsPending(store) && Find(store.Folder) < 0) throw new IOException("Unknown native account.");

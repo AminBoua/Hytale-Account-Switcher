@@ -122,6 +122,31 @@ internal static class SessionChecks
             Assert(storage.Catalog.Stores.Single().Profile == profile && storage.Catalog.Selected == pending.Folder,
                 "The same readiness report verifies the account after the marker is unlocked.");
             Assert(!await Add(request), "Add rejects the obsolete readiness request.");
+            {
+                var secondary = storage.CreatePending();
+                var secondaryProfile = Guid.NewGuid();
+                var secondarySnapshot = Path.Combine(storage.Folder(secondary.Folder), "AppData", "Hytale");
+                WindowsPermissions.CreatePrivateDirectory(secondarySnapshot);
+                WindowsFiles.Write(Path.Combine(secondarySnapshot, "account.dat"), [66], privateFile: true);
+                var savedSecondary = storage.CommitPending(secondary, secondaryProfile, "Secondary");
+                storage.VerifyProfile(pending, profile, select: true);
+                Assert(await command(Payload(new { action = "logout", request = Get<string>("readyRequest"), store = savedSecondary.Folder })),
+                    "Logging out an inactive saved account is accepted directly.");
+                transition = Get<Task>("transition");
+                await transition.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert(storage.Catalog.Stores.Single(s => s.Folder == savedSecondary.Folder).SignedOut &&
+                    !File.Exists(Path.Combine(storage.Folder(savedSecondary.Folder), "AppData", "Hytale", "account.dat")) &&
+                    storage.Catalog.Selected == pending.Folder && Get<NativeStore>("active").Folder == pending.Folder &&
+                    Get<bool>("verified") && WindowsFiles.Read(marker).SequenceEqual(new byte[] { 65 }),
+                    "Logging out an inactive account signs it out, deletes its snapshot, and preserves the active session.");
+                var reopened = new AccountStorage(root);
+                Assert(reopened.Catalog.Stores.Single(s => s.Folder == savedSecondary.Folder).SignedOut &&
+                    reopened.Catalog.Selected == pending.Folder,
+                    "Restart preserves the inactive account logout and active selection.");
+                var threw = false;
+                try { storage.ClearSnapshot(pending); } catch (IOException) { threw = true; }
+                Assert(threw, "ClearSnapshot refuses to clear the active account snapshot.");
+            }
             Assert(await Add(Get<string>("readyRequest")), "Add accepts the verified request immediately.");
             transition = Get<Task>("transition");
             await transition.WaitAsync(TimeSpan.FromSeconds(5));

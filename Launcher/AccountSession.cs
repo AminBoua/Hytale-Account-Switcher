@@ -281,8 +281,9 @@ internal sealed class AccountSession(AccountStorage storage)
             if (target.Folder != active?.Folder || !verified) Begin("Saved account switch requested", () => Switch(target));
             return true;
         }
-        if (action != "logout" || !verified || active?.Folder != target.Folder) return false;
-        Begin("Native logout requested", () => Logout(target));
+        if (action != "logout" || !verified || active is null) return false;
+        if (active.Folder == target.Folder) Begin("Native logout requested", () => Logout(target));
+        else Begin("Saved account logout requested", () => LogoutSaved(target));
         return true;
     }
 
@@ -529,6 +530,18 @@ internal sealed class AccountSession(AccountStorage storage)
         }
         signInRecovery = RequestId();
         await ShowSignIn();
+    }
+
+    private Task LogoutSaved(NativeStore target)
+    {
+        RequireOwner();
+        if (active?.Folder == target.Folder) return Logout(target);
+        storage.MarkSignedOut(target);
+        try { storage.ClearSnapshot(target); }
+        catch (Exception error) { LogError("Clearing saved account snapshot", error); }
+        message = "Logged out " + target.Label + ".";
+        Log("Saved account logged out.");
+        return Task.CompletedTask;
     }
 
     private async Task ShowSignIn()
