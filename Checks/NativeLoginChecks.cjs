@@ -25,8 +25,8 @@ class FixtureUrl {
     this.href = this;
   }
 }
-let timerId = 0, automaticSwitch = false, automaticSignIn = false, signInAttempts = 0, disconnected = false, loadGate, urlGate, commandGate, stateGate, refresh;
-let verifyReadiness = false, rejectAdd = false, addRejection, holdFailedLogin = false;
+let timerId = 0, fastSwitch = 0, automaticSwitch = false, automaticSignIn = false, signInAttempts = 0, disconnected = false, loadGate, urlGate, commandGate, stateGate, refresh, observerOpts, bodyClicks = 0;
+let verifyReadiness = false, rejectAdd = false, rejectSelect = false, addRejection, holdFailedLogin = false;
 let nativeGate, nativeFailure, logoutGate, verificationGate, now = Date.now(), completed = false, reloads = 0;
 process.on('beforeExit', () => {
   if (!completed && !process.exitCode) {
@@ -92,7 +92,9 @@ function element(className = '') {
   return { className, dataset: {}, children: [], handlers: {}, attrs: {},
     get attributes() { return Object.keys(this.attrs).map(name => ({ name })); },
     append(child) { child.parent = this; this.children.push(child); },
+    after(sibling) { sibling.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this) + 1, 0, sibling); },
     setAttribute(name, value) { this.attrs[name] = value; },
+    removeAttribute(name) { delete this.attrs[name]; },
     hasAttribute(name) { return Object.hasOwn(this.attrs, name); },
     toggleAttribute(name, enabled) { if (enabled) this.attrs[name] = ''; else delete this.attrs[name]; },
     addEventListener(name, fn, capture = false) { this.handlers[name] = { fn, capture }; },
@@ -121,6 +123,7 @@ const document = element(), body = element(), login = element('login__container'
 document.documentElement = element(); document.append(document.documentElement);
 if (v3) document.documentElement.setAttribute('data-v3', '');
 document.body = body; document.documentElement.append(body); body.append(login); body.append(app);
+body.click = () => { bodyClicks++; };
 app.id = 'app'; app.__vue_app__ = { config: { globalProperties: { $pinia: { _s: new Map() } } } };
 const nativeScript = element(); nativeScript.src = 'http://wails.localhost/assets/index-renamed.js'; body.append(nativeScript);
 document.currentScript = { src: 'http://127.0.0.1:1234/cap/ui.js' };
@@ -158,16 +161,17 @@ const playBlocked = () => {
   return event.defaultPrevented;
 };
 const source = fs.readFileSync('Launcher/NativeDropdown.js', 'utf8');
+const location = { origin: 'http://wails.localhost', pathname: '/launch-game' };
 state.session = { request: 'startup-run', operation: 'run' }; state.busy = true;
 user.getUserProfile = null;
 vm.runInNewContext(source, {
-  location: { origin: 'http://wails.localhost', pathname: '/launch-game' }, window, document, URL: FixtureUrl, AbortSignal,
+  location, window, document, URL: FixtureUrl, AbortSignal,
   Date: class extends Date { static now() { return now; } },
-  MutationObserver: class { constructor(fn) { refresh = fn; } observe() {} },
+  MutationObserver: class { constructor(fn) { refresh = fn; } observe(_target, opts) { observerOpts = opts; } },
   setInterval: (fn, delay) => { assert.equal(delay, 1000, 'idle polling remains at one second'); tick = fn; },
   setTimeout: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId; },
   clearTimeout: id => timers.delete(id),
-  alert: message => { if (!rejectAdd) throw Error(message); addRejection = message; },
+  alert: message => { if (!rejectAdd && !rejectSelect) throw Error(message); addRejection = message; },
   fetch: async (url, options) => {
     if (options.body) {
       const data = JSON.parse(options.body); calls.push(data); await commandGate;
@@ -177,6 +181,7 @@ vm.runInNewContext(source, {
         throw Error('command POST failed before delivery');
       }
       if (data.action === 'add' && rejectAdd && data.request !== state.readyRequest) return { ok: false, status: 400 };
+      if (data.action === 'select' && rejectSelect) return { ok: false, status: 400 };
       if (verifyReadiness && data.action === 'ready' && data.readyRequest === state.readyRequest) {
         state.profile = data.profile;
         state.readyRequest = 'verified-after-event';
@@ -185,12 +190,12 @@ vm.runInNewContext(source, {
       if (data.action === 'add') state.login = 'login-' + ++requestId;
       if ((data.action === 'cancel' || (data.action === 'login-failed' && !holdFailedLogin)) && data.loginRequest === state.login) state.login = null;
       if (automaticSwitch && data.action === 'select') {
-        state.busy = true; state.session = { request: 'fast-stop', operation: 'stop' };
+        state.busy = true; state.session = { request: 'fast-' + ++fastSwitch + '-stop', operation: 'stop' };
       }
       if (automaticSwitch && data.action === 'session-result') {
         const stages = ['stop', 'load', 'run'];
         const next = stages[stages.indexOf(state.session.operation) + 1];
-        state.session = next ? { request: 'fast-' + next, operation: next } : null;
+        state.session = next ? { request: 'fast-' + fastSwitch + '-' + next, operation: next } : null;
         if (!next) {
           state.busy = false; state.active = state.selected = 'accountA'; state.profile = accountA.uuid;
         }
@@ -1065,6 +1070,317 @@ vm.runInNewContext(source, {
     await immediateUpdate();
   }
   console.log('PASS a failed browser request retries report delivery only and stays fenced until recovery');
+  {
+    // Safe in-place 'resume' operation checks.
+    timers.clear();
+    state.session = null; state.logout = null; state.login = null; state.busy = state.holdLogin = false;
+    state.active = state.selected = 'accountB'; state.profile = accountB.uuid;
+    state.readyRequest = 'resume-ready';
+    nativeProfile = user.getUserProfile = accountB;
+    location.pathname = '/launch-game';
+    await tick();
+
+    // Happy path: hya:stop -> hya:run!, resumed: true, zero userLoads, zero reloads.
+    const beforeActions = nativeActions.length, beforeLoads = userLoads, beforeReloads = reloads;
+    state.session = { request: 'resume-ok', operation: 'resume', profile: accountB.uuid }; state.busy = true;
+    await tick();
+    assert.deepEqual(nativeActions.slice(beforeActions), ['hya:stop', 'hya:run!'], 'resume happy path stops and restarts native tasks');
+    assert.deepEqual(calls.at(-1), { action: 'session-result', request: 'resume-ok', success: true,
+      profile: accountB.uuid, username: accountB.username, loggedIn: true, resumed: true },
+      'resume happy path reports resumed: true with profile');
+    assert.equal(userLoads, beforeLoads, 'resume happy path never calls user.load');
+    assert.equal(reloads, beforeReloads, 'resume happy path never emits reload (zero loading screen)');
+
+    // Delivery-failure retry executes once and resends cached result.
+    timers.clear();
+    const beforeRetryActions = nativeActions.length, beforeRetryLoads = userLoads, beforeRetryReloads = reloads;
+    state.session = { request: 'resume-retry', operation: 'resume', profile: accountB.uuid }; state.busy = true;
+    deliveryFailures.set('resume-retry', 1);
+    await tick();
+    const firstResume = calls.at(-1);
+    assert.equal(firstResume.resumed, true);
+    assert(!delivered.some(call => call.request === 'resume-retry'), 'first resume delivery failed');
+    const retryTask = [...timers.entries()].at(-1);
+    assert(retryTask && retryTask[1].delay <= 25, 'failed resume delivery retries immediately');
+    timers.delete(retryTask[0]); await retryTask[1].fn();
+    assert.deepEqual(delivered.at(-1), firstResume, 'resume retry resends exact cached result');
+    assert.deepEqual(nativeActions.slice(beforeRetryActions), ['hya:stop', 'hya:run!'], 'resume executes exactly once across delivery retries');
+    assert.equal(userLoads, beforeRetryLoads); assert.equal(reloads, beforeRetryReloads);
+
+    // Fallback cases: diverged native profile, signed out, /error pathname, mismatched user.getUserProfile, uncertain.
+    const fallbackCases = [
+      { name: 'diverged', setup: () => { nativeProfile = accountA; user.getUserProfile = accountB; location.pathname = '/launch-game'; } },
+      { name: 'signed-out', setup: () => { nativeProfile = null; user.getUserProfile = accountB; location.pathname = '/launch-game'; } },
+      { name: 'error-route', setup: () => { nativeProfile = accountB; user.getUserProfile = accountB; location.pathname = '/error'; } },
+      { name: 'mismatched-store', setup: () => { nativeProfile = accountB; user.getUserProfile = accountA; location.pathname = '/launch-game'; } }
+    ];
+    for (const tc of fallbackCases) {
+      tc.setup();
+      const a0 = nativeActions.length, l0 = userLoads, r0 = reloads;
+      state.session = { request: 'resume-fallback-' + tc.name, operation: 'resume', profile: accountB.uuid }; state.busy = true;
+      await tick();
+      assert.deepEqual(nativeActions.slice(a0), ['hya:stop'], 'resume fallback (' + tc.name + ') runs hya:stop only and skips hya:run!');
+      assert.equal(calls.at(-1).success, true);
+      assert.equal(calls.at(-1).resumed, false, 'resume fallback (' + tc.name + ') reports resumed: false');
+      assert.equal(userLoads, l0); assert.equal(reloads, r0);
+    }
+    location.pathname = '/launch-game';
+    nativeProfile = user.getUserProfile = accountB;
+
+    // Uncertain fallback: set uncertain via a timed-out stop, settle it, then confirm resume returns resumed: false.
+    {
+      timers.clear();
+      const gate = deferred(); nativeGate = gate.promise;
+      state.session = { request: 'resume-uncertain-stop', operation: 'stop' }; state.busy = true;
+      const stalled = tick(); await expireWait(); await stalled;
+      nativeGate = null; gate.resolve(); await new Promise(setImmediate);
+      const a0 = nativeActions.length, l0 = userLoads, r0 = reloads;
+      state.session = { request: 'resume-fallback-uncertain', operation: 'resume', profile: accountB.uuid }; state.busy = true;
+      await tick();
+      assert.deepEqual(nativeActions.slice(a0), ['hya:stop'], 'uncertain resume skips hya:run!');
+      assert.equal(calls.at(-1).success, true);
+      assert.equal(calls.at(-1).resumed, false, 'uncertain resume reports resumed: false');
+      assert.equal(userLoads, l0); assert.equal(reloads, r0);
+      // Clear uncertain via verified run.
+      state.session = { request: 'resume-clear-uncertain', operation: 'run' };
+      await tick();
+      state.session = null; state.busy = false; await tick();
+    }
+  }
+  console.log('PASS resume happy path, delivery-failure retry, and all fallback cases preserve zero reloads');
+  {
+    // Instant native-identical single continuous loading overlay on account switch.
+    assert.deepEqual(JSON.parse(JSON.stringify(observerOpts)), { childList: true, subtree: true, characterData: true },
+      'MutationObserver observes characterData so Vue text updates mirror live');
+    timers.clear();
+    state.session = null; state.logout = null; state.login = null; state.busy = state.holdLogin = false;
+    state.active = state.selected = 'accountB'; state.profile = accountB.uuid;
+    state.readyRequest = 'switch-overlay-ready';
+    nativeProfile = user.getUserProfile = accountB;
+    location.pathname = '/launch-game';
+    const appContainer = element('app-container');
+    const appContent = element('app-content');
+    const appFooter = element('app-footer');
+    let launchView = element('launch-game');
+    const logoImg = element('logo__image'); logoImg.src = 'http://wails.localhost/assets/logo.png';
+    launchView.append(logoImg);
+    appContent.append(launchView);
+    appContainer.append(appContent);
+    appContainer.append(appFooter);
+    body.append(appContainer);
+    app.__vue_app__.config.globalProperties.$t = key => key === 'init.loading' ? 'Chargement...' : key;
+    await tick();
+
+    // 1. Clicking already-active verified account does NOT mount overlay or set attribute.
+    let release; commandGate = new Promise(resolve => { release = resolve; });
+    const sameClick = command('select', 'accountB');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false, 'clicking active verified account does not set data-account-switching');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null, 'clicking active verified account does not mount loading overlay');
+    release(); await sameClick; commandGate = null; await immediateUpdate();
+
+    // 2. Clicking a different account synchronously mounts overlay via appContent.after(view) (sibling BEFORE .app-footer),
+    //    never inside .app-content.
+    commandGate = new Promise(resolve => { release = resolve; });
+    const switching = command('select', 'accountA');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'selecting different account sets data-account-switching synchronously');
+    assert.equal(appContent.querySelector('.native-account-loading'), null, 'overlay is NOT mounted inside Vue .app-content');
+    const overlay = appContainer.querySelector('.native-account-loading');
+    assert(overlay, 'selecting different account mounts .native-account-loading inside .app-container synchronously');
+    assert.equal(appContainer.children.indexOf(overlay), appContainer.children.indexOf(appContent) + 1,
+      'overlay sits directly after .app-content and before .app-footer');
+    assert.equal(appContainer.children.indexOf(appFooter), appContainer.children.indexOf(overlay) + 1);
+    const overlayLogo = overlay.querySelector('.native-account-loading__logo')?.children[0];
+    assert(overlayLogo && overlayLogo.src === 'http://wails.localhost/assets/logo.png' && overlayLogo.alt === 'Hytale logo' && overlayLogo.draggable === false,
+      'loading overlay preserves the native logo src and attributes');
+    assert.equal(overlay.querySelector('.native-account-loading__message')?.textContent, 'Chargement...',
+      'loading overlay uses localized init.loading message');
+
+    // 3. Model real C# Gap 1 (stop -> session:null, busy:true, holdLogin:true, readyRequest:null) AND transient !state blip.
+    state.busy = true; state.holdLogin = true; state.readyRequest = null;
+    state.session = { request: 'gap-stop', operation: 'stop' };
+    release(); await switching; commandGate = null;
+    await immediateUpdate();
+    assert.equal(calls.at(-1).action, 'session-result');
+    assert.equal(calls.at(-1).request, 'gap-stop');
+    // Gap 1: C# Request() finally clears session while Capture+Activate run (busy:true, holdLogin:true, readyRequest:null).
+    state.session = null;
+    const callsBeforeGap = calls.length;
+    const runFastPoll = async () => {
+      assert.equal(timers.size, 1, 'fast transition poll is scheduled');
+      const [id, task] = [...timers.entries()][0];
+      assert.equal(task.delay, 25);
+      timers.delete(id);
+      await task.fn();
+    };
+    await runFastPoll();
+    assert.equal(calls.length, callsBeforeGap, 'Gap 1 produces zero spurious session-result or ready calls');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay holds across Capture/Activate I/O gap');
+    // Transient GET /state failure mid-switch MUST NOT drop the overlay!
+    disconnected = true; await runFastPoll();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'transient !state never clears switching overlay');
+    assert(appContainer.querySelector('.native-account-loading'), 'overlay remains mounted across transient disconnect');
+    disconnected = false;
+    // Complete load -> run -> reload -> helper settlement.
+    nativeProfile = accountA;
+    state.session = { request: 'gap-load', operation: 'load' };
+    await tick();
+    assert.equal(calls.at(-1).request, 'gap-load');
+    state.session = { request: 'gap-run', operation: 'run' };
+    const beforeRaceReloads = reloads;
+    await runFastPoll();
+    assert.equal(reloads, beforeRaceReloads + 1, 'full switch emits reload before helper settles');
+    state.session = null; state.busy = false; state.holdLogin = false;
+    state.active = state.selected = 'accountA'; state.profile = accountA.uuid; state.readyRequest = 'post-gap-ready';
+    await runFastPoll();
+    assert.equal(timers.size, 0, 'settled switch schedules no extra fast timers while waiting for InitView');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay stays up after helper settles before InitView mounts');
+
+    // 4. Phase 3 (init): InitView mounts inside hidden .app-content; overlay STAYS UP and mirrors .spinner__message live!
+    location.pathname = '/init';
+    launchView.remove();
+    const initLogo = element('init-view__logo');
+    const spinnerMsg = element('spinner__message'); spinnerMsg.textContent = 'Chargement...';
+    appContent.append(initLogo); appContent.append(spinnerMsg);
+    refresh();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay stays continuous across InitView mount');
+    assert(appContainer.querySelector('.native-account-loading'), 'overlay node stays mounted throughout InitView');
+    spinnerMsg.textContent = 'Fetching account data...';
+    refresh();
+    assert.equal(overlay.querySelector('.native-account-loading__message')?.textContent, 'Fetching account data...',
+      'overlay mirrors InitView spinner message updates live');
+    spinnerMsg.textContent = 'Checking for updates...';
+    refresh();
+    assert.equal(overlay.querySelector('.native-account-loading__message')?.textContent, 'Checking for updates...',
+      'overlay mirrors subsequent InitView spinner message updates');
+    // Unmounting InitView on /launch-game before new LaunchGameView mounts must not flash an empty .app-content.
+    location.pathname = '/launch-game';
+    initLogo.remove(); spinnerMsg.remove();
+    refresh();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true,
+      'overlay holds across intermediate unmount tick on /launch-game until new LaunchGameView mounts');
+    const clicksBeforeSuccess = bodyClicks;
+    const newLaunchView = element('launch-game');
+    newLaunchView.append(logoImg);
+    appContent.append(newLaunchView);
+    launchView = newLaunchView;
+    refresh();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false,
+      'mounting new LaunchGameView after InitView clears data-account-switching');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null,
+      'mounting new LaunchGameView after InitView removes .native-account-loading');
+    assert.equal(bodyClicks, clicksBeforeSuccess, 'successful switch does not dispatch outside click');
+
+    // 5. Fast InitView skip (reloading -> new .launch-game directly without observing .init-view__logo).
+    automaticSwitch = true;
+    state.active = state.selected = 'accountB'; state.profile = accountB.uuid;
+    nativeProfile = user.getUserProfile = accountB;
+    await tick();
+    await command('select', 'accountA');
+    while (state.busy || timers.size) {
+      const [id, task] = [...timers.entries()][0];
+      timers.delete(id); await task.fn();
+    }
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay holds while old LaunchGameView is still mounted');
+    launchView.remove();
+    launchView = element('launch-game'); launchView.append(logoImg); appContent.append(launchView);
+    refresh();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false,
+      'fast InitView skip clears overlay as soon as new LaunchGameView instance mounts');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null);
+
+    // 6. Universal non-launch terminal route exit after InitView (/login, /eula, /error/fatal).
+    for (const terminalPath of ['/login', '/eula', '/error/fatal']) {
+      state.active = state.selected = 'accountB'; state.profile = accountB.uuid;
+      nativeProfile = user.getUserProfile = accountB;
+      await tick();
+      await command('select', 'accountA');
+      while (state.busy || timers.size) {
+        const [id, task] = [...timers.entries()][0];
+        timers.delete(id); await task.fn();
+      }
+      location.pathname = '/init';
+      launchView.remove();
+      appContent.append(initLogo);
+      refresh();
+      assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay holds during InitView before ' + terminalPath);
+      location.pathname = terminalPath;
+      initLogo.remove();
+      refresh();
+      assert.equal(document.documentElement.hasAttribute('data-account-switching'), false,
+        'exiting InitView to ' + terminalPath + ' clears overlay immediately');
+      assert.equal(appContainer.querySelector('.native-account-loading'), null);
+      location.pathname = '/launch-game';
+      launchView = element('launch-game'); launchView.append(logoImg); appContent.append(launchView);
+    }
+
+    // 7. 3-second reloading fallback clears overlay if InitView never mounts on /launch-game, without leaving extra timers.
+    state.active = state.selected = 'accountB'; state.profile = accountB.uuid;
+    nativeProfile = user.getUserProfile = accountB;
+    await tick();
+    const beforeFallbackReloads = reloads;
+    await command('select', 'accountA');
+    while (state.busy || timers.size) {
+      const [id, task] = [...timers.entries()][0];
+      timers.delete(id); await task.fn();
+    }
+    assert.equal(reloads, beforeFallbackReloads + 1, 'fallback switch emits reload');
+    assert.equal(timers.size, 0, 'fallback wait adds no extra timers');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay holds before 3s fallback elapses');
+    assert(appContainer.querySelector('.native-account-loading'));
+    now += 2999; await tick();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay still holds at 2999ms');
+    assert(appContainer.querySelector('.native-account-loading'));
+    now += 1; await tick();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false, '3s fallback clears data-account-switching when InitView never mounts');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null, '3s fallback removes .native-account-loading when InitView never mounts');
+    assert.equal(timers.size, 0, '3s fallback cleanup leaves no extra timers');
+
+    // 8. Sustained continuous disconnect (>= 3000ms) failsafe clears stuck overlay.
+    automaticSwitch = false;
+    state.active = state.selected = 'accountB'; state.profile = accountB.uuid;
+    nativeProfile = user.getUserProfile = accountB;
+    await tick();
+    state.busy = true; state.holdLogin = true;
+    await command('select', 'accountA');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true);
+    disconnected = true;
+    await tick(); // starts disconnectedSince
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'disconnect at 0ms does not clear');
+    now += 2999; await tick();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'disconnect at 2999ms does not clear');
+    now += 1; await tick();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false, 'continuous disconnect at 3000ms clears overlay safely');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null);
+    disconnected = false; state.busy = false; state.holdLogin = false;
+    await tick();
+
+    // 9. Rejected/failed select clears overlay immediately AND dispatches outside click to close open dropdown on same LaunchGameView.
+    rejectSelect = true;
+    const clicksBeforeReject = bodyClicks;
+    commandGate = new Promise(resolve => { release = resolve; });
+    const rejected = command('select', 'accountA');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), true, 'overlay mounts before rejected select responds');
+    assert(appContainer.querySelector('.native-account-loading'));
+    release(); await rejected; commandGate = null; rejectSelect = false;
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false, 'rejected select clears data-account-switching immediately');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null, 'rejected select removes .native-account-loading immediately');
+    assert.equal(bodyClicks, clicksBeforeReject + 1, 'rejected select returning to same LaunchGameView closes open HyDropdownComponent');
+    await immediateUpdate();
+
+    // 10. Clicking Cancel login NEVER sets data-account-switching or mounts overlay.
+    await command('add'); await immediateUpdate();
+    commandGate = new Promise(resolve => { release = resolve; });
+    const cancelling = command('cancel');
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false, 'Cancel login never sets data-account-switching');
+    assert.equal(appContainer.querySelector('.native-account-loading'), null, 'Cancel login never mounts .native-account-loading');
+    release(); await cancelling; commandGate = null; await immediateUpdate();
+    assert.equal(document.documentElement.hasAttribute('data-account-switching'), false);
+    assert.equal(appContainer.querySelector('.native-account-loading'), null);
+
+    delete app.__vue_app__.config.globalProperties.$t;
+    appContainer.remove();
+  }
+  console.log('PASS single continuous switching overlay survives Gap 1 and transient disconnects, mirrors InitView text, exits cleanly on new LaunchGameView/terminal routes/fallbacks, closes dropdown on rollback, and stays off for active account and Cancel login');
   if (v3) assert.deepEqual([...new Set(nativeIds)].sort(), [3368857785, 1620947387, 610529274, 1936072634, 2849768493, 3574846720].sort(),
     'v3 scenarios exercise every verified native binding without legacy globals');
   console.log('PASS native account scenarios (' + mode + ')');
