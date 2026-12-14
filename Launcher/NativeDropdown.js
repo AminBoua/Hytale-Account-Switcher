@@ -14,6 +14,14 @@
     .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:active:not(:disabled) { background-color:#4e59774d; }
     .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout]:disabled { opacity:.3; cursor:not-allowed; }
     .launch-game__profile-dropdown .hy-dropdown__item[data-native-store] [data-native-logout] svg { width:14px; height:14px; display:block; pointer-events:none; }
+    html[data-account-switching] .app-content, html[data-account-switching] .window-header__cog-container { display:none !important; }
+    .native-account-loading { z-index:1; flex:1; position:relative; overflow:auto; }
+    .native-account-loading__logo { display:flex; justify-content:center; }
+    .native-account-loading__logo img { height:228px; pointer-events:none; }
+    .native-account-loading__spinner { display:flex; flex-direction:column; justify-content:center; align-items:center; min-height:200px; }
+    .native-account-loading__loader { width:24px; height:24px; margin-bottom:14px; border:3px solid #d2d9e233; border-top-color:#78a1ff; border-radius:50%; animation:1s linear infinite native-account-spin; }
+    .native-account-loading__message { color:#8b949f; margin:0; font-family:Nunito Sans,sans-serif; font-size:14px; font-weight:500; }
+    @keyframes native-account-spin { to { transform:rotate(360deg); } }
   `;
   (document.head ?? document.body).append(style);
   const url = new URL(document.currentScript.src);
@@ -21,6 +29,7 @@
   let state, user, pending = false, signature = '', reported = '', loginSince = 0, loginOpened = '', loginCompleted = '';
   let reportedReadyRequest, readinessEvent, loginFailure;
   let logoutResult, sessionResult, sessionReloaded, updating = false;
+  let switchingPhase = null, switchingLaunchEl = null, switchingReloadAt = 0, disconnectedSince = 0;
   let nativeWork, userLoad, uncertain = false;
   let signInRetryAt = 0, signInRetryDelay = 250;
   const timeout = Symbol('timeout'), withdrawn = Symbol('withdrawn');
@@ -77,21 +86,92 @@
     return !state || state.busy || state.login ||
       ((action === 'add' || action === 'logout') && (!state.profile || state.holdLogin || state.signInRecovery));
   }
+  function showSwitching() {
+    const host = document.querySelector('.app-content');
+    if (!host) return;
+    switchingPhase = 'switching';
+    switchingLaunchEl = document.querySelector('.launch-game');
+    switchingReloadAt = 0;
+    disconnectedSince = 0;
+    document.documentElement?.setAttribute('data-account-switching', '');
+    if (document.querySelector('.native-account-loading')) return;
+    const logoSrc = document.querySelector('.logo__image')?.src;
+    const loadingText = document.querySelector('#app')?.__vue_app__?.config.globalProperties.$t?.('init.loading') || 'Loading...';
+    const view = document.createElement('div');
+    view.className = 'native-account-loading'; view.setAttribute('role', 'status');
+    const logo = document.createElement('div'); logo.className = 'native-account-loading__logo';
+    if (logoSrc) {
+      const img = document.createElement('img');
+      img.alt = 'Hytale logo'; img.draggable = false; img.src = logoSrc;
+      logo.append(img);
+    }
+    const spinner = document.createElement('div'); spinner.className = 'native-account-loading__spinner';
+    const loader = document.createElement('div');
+    loader.className = 'native-account-loading__loader'; loader.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('p'); text.className = 'native-account-loading__message';
+    text.textContent = loadingText;
+    spinner.append(loader); spinner.append(text);
+    view.append(logo); view.append(spinner);
+    host.after(view);
+  }
+  function clearSwitching() {
+    const sameLaunch = switchingLaunchEl && document.querySelector('.launch-game') === switchingLaunchEl;
+    switchingPhase = null; switchingLaunchEl = null; switchingReloadAt = 0; disconnectedSince = 0;
+    document.documentElement?.removeAttribute('data-account-switching');
+    document.querySelector('.native-account-loading')?.remove();
+    if (sameLaunch && document.querySelector('.hy-dropdown__list')) document.body?.click?.();
+  }
+  function maybeClearSwitching() {
+    if (!switchingPhase) return;
+    const hasInitLogo = !!document.querySelector('.init-view__logo');
+    const currentLaunch = document.querySelector('.launch-game');
+    if (switchingPhase === 'reloading' && hasInitLogo) switchingPhase = 'init';
+    if (switchingPhase === 'init') {
+      const nextText = document.querySelector('.spinner__message')?.textContent;
+      const msgEl = document.querySelector('.native-account-loading__message');
+      if (nextText && msgEl && msgEl.textContent !== nextText) msgEl.textContent = nextText;
+    }
+    let settled;
+    if (state) {
+      disconnectedSince = 0;
+      settled = !pending && !state.busy && !state.session && !state.holdLogin;
+    } else {
+      disconnectedSince ||= Date.now();
+      settled = !pending && Date.now() - disconnectedSince >= 3000;
+    }
+    if (switchingPhase === 'switching') {
+      if (settled) clearSwitching();
+    } else if (switchingPhase === 'reloading') {
+      if ((currentLaunch && switchingLaunchEl && currentLaunch !== switchingLaunchEl && settled) ||
+          (!currentLaunch && !hasInitLogo && location.pathname !== '/launch-game' && location.pathname !== '/init') ||
+          (settled && switchingReloadAt > 0 && Date.now() - switchingReloadAt >= 3000)) {
+        clearSwitching();
+      }
+    } else if (switchingPhase === 'init' && !hasInitLogo) {
+      if (!currentLaunch) {
+        if (location.pathname !== '/init' && location.pathname !== '/launch-game') clearSwitching();
+      } else if (settled) {
+        clearSwitching();
+      }
+    }
+  }
   async function command(action, store) {
     if (pending || unavailable(action)) return;
     const loginRequest = state.login;
     const requestId = state.readyRequest;
     if (action !== 'cancel' && requestId && state.profile && user?.getUserProfile?.uuid !== state.profile) return;
+    if (action === 'select' && store && (store !== state.active || !state.profile)) showSwitching();
     pending = action; commandVersion++;
     if (action === 'cancel') { loginCompleted = ''; reported = ''; }
     try { await request('command', { action, ...(store ? { store } : {}),
       ...(action === 'cancel' ? { loginRequest } : requestId ? { request: requestId } : {}) }); }
-    catch (error) { alert(error.message); }
+    catch (error) { clearSwitching(); alert(error.message); }
     finally {
       // Discard polls started before this command; never allow Play against stale switch state.
       commandVersion++; state = null;
       try { state = await request('state'); } catch { /* Keep Play blocked while disconnected. */ }
       pending = false;
+      maybeClearSwitching();
       refresh();
       wake();
     }
@@ -110,6 +190,7 @@
     event.preventDefault(); event.stopImmediatePropagation(); void command('logout', state?.active);
   }, true);
   function refresh() {
+    maybeClearSwitching();
     const dropdown = document.querySelector('.launch-game__profile-dropdown');
     const list = dropdown?.querySelector('.hy-dropdown__list');
     if (!list || !state) return;
@@ -168,6 +249,7 @@
       const next = await request('state');
       if (version !== commandVersion) return;
       state = next;
+      maybeClearSwitching();
       if (!state.signInRecovery) { signInRetryAt = 0; signInRetryDelay = 250; }
       if (sessionResult?.request !== state.session?.request) sessionResult = null;
       if (logoutResult?.request !== state.logout) logoutResult = null;
@@ -209,21 +291,32 @@
       if (!user) user = document.querySelector('#app')?.__vue_app__?.config.globalProperties.$pinia?._s.get('user');
       if (state.session) {
         if (!sessionResult) {
-          const operation = state.session.operation, requestId = state.session.request;
+          const operation = state.session.operation, requestId = state.session.request, expected = state.session.profile;
           if (operation === 'run' && !user) return;
-          let success = false, profile = null, loggedIn = null;
+          let success = false, profile = null, loggedIn = null, resumed = false;
           try {
-            if (!['stop', 'load', 'run', 'clear'].includes(operation)) throw new Error('Invalid native operation.');
-            // Signed-out UI refresh must not start authenticated background tasks.
-            if (operation !== 'run' || await native(() => api.go.account.Service.IsUserLoggedIn()))
-              await native(() => api.go.account.Service.CheckNetworkMode(operation === 'clear', 'hya:' +
-                (operation === 'run' ? 'run!' : operation === 'clear' ? 'stop' : operation)));
-            if (operation !== 'stop') {
-              if (operation === 'load' && !await native(() => api.go.account.Service.HasValidSession())) throw new Error('Saved native session is signed out.');
+            if (!['stop', 'load', 'run', 'clear', 'resume'].includes(operation)) throw new Error('Invalid native operation.');
+            if (operation === 'resume') {
+              await native(() => api.go.account.Service.CheckNetworkMode(false, 'hya:stop'));
               loggedIn = await native(() => api.go.account.Service.IsUserLoggedIn());
               if (loggedIn) profile = await native(() => api.go.user.Service.GetUserProfile());
-              if (operation === 'run') {
-                await loadUser();
+              if (loggedIn && profile?.uuid && profile.uuid === expected && user?.getUserProfile?.uuid === profile.uuid &&
+                  !uncertain && !userLoad && location.pathname === '/launch-game') {
+                await native(() => api.go.account.Service.CheckNetworkMode(false, 'hya:run!'));
+                resumed = true;
+              }
+            } else {
+              // Signed-out UI refresh must not start authenticated background tasks.
+              if (operation !== 'run' || await native(() => api.go.account.Service.IsUserLoggedIn()))
+                await native(() => api.go.account.Service.CheckNetworkMode(operation === 'clear', 'hya:' +
+                  (operation === 'run' ? 'run!' : operation === 'clear' ? 'stop' : operation)));
+              if (operation !== 'stop') {
+                if (operation === 'load' && !await native(() => api.go.account.Service.HasValidSession())) throw new Error('Saved native session is signed out.');
+                loggedIn = await native(() => api.go.account.Service.IsUserLoggedIn());
+                if (loggedIn) profile = await native(() => api.go.user.Service.GetUserProfile());
+                if (operation === 'run') {
+                  await loadUser();
+                }
               }
             }
             success = true;
@@ -233,11 +326,15 @@
             if (error === timeout) success = null;
           }
           sessionResult = { action: 'session-result', request: requestId, success,
-            profile: profile?.uuid ?? null, username: profile?.username ?? null, loggedIn };
+            profile: profile?.uuid ?? null, username: profile?.username ?? null, loggedIn,
+            ...(operation === 'resume' ? { resumed } : {}) };
         }
         if (!await confirmCurrent()) return;
         if (state.session.operation === 'run' && sessionResult.success && sessionReloaded !== sessionRequest) {
           uncertain = false; reported = ''; sessionReloaded = sessionRequest;
+          if (switchingPhase === 'switching') {
+            switchingPhase = 'reloading'; switchingReloadAt = Date.now();
+          }
           api.runtime.EventsEmit('reload');
         }
         await request('command', sessionResult);
@@ -326,7 +423,7 @@
         wake();
       }
       refresh();
-    } catch { if (version === commandVersion) state = null; /* Block Play without discarding a newer command's state. */ }
+    } catch { if (version === commandVersion) { state = null; maybeClearSwitching(); } /* Block Play without discarding a newer command's state. */ }
     finally {
       updating = false;
       // Keep the idle poll quiet; advance native transitions without one-second gaps.
@@ -358,6 +455,6 @@
       };
     } catch { return; /* Keep Play gated if this exact build's shared runtime cannot load. */ }
   }
-  new MutationObserver(refresh).observe(document.body, { childList: true, subtree: true });
+  new MutationObserver(refresh).observe(document.body, { childList: true, subtree: true, characterData: true });
   setInterval(update, 1000); void update();
 })();
