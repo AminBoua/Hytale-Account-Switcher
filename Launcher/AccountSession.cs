@@ -187,8 +187,8 @@ internal sealed class AccountSession(AccountStorage storage)
             holdLogin,
             login = login?.Folder,
             logout = exchange?.Action == "logout-result" ? exchange.Id : null,
-            session = exchange?.Action == "session-result" ? new { request = exchange.Id, operation = exchange.Operation } : null,
-            readyRequest,
+            session = exchange?.Action == "session-result" ? new { request = exchange.Id, operation = exchange.Operation, profile = exchange.Expected } : null,
+            readyRequest = transition is null || exchange?.Action == "ready" ? readyRequest : null,
             signInRecovery,
             message
         });
@@ -242,7 +242,7 @@ internal sealed class AccountSession(AccountStorage storage)
                 Begin("Browser login completed", () => FinishAdd(pending, previous, profile, Field(data, "username")));
             }
             else
-                Begin("Recovering browser login", () => RecoverAdd(pending, previous, action == "cancel" ? "Browser login cancelled." : "Browser login failed."));
+                Begin("Recovering browser login", () => RecoverAdd(pending, previous, action == "cancel" ? "Browser login cancelled." : "Browser login failed.", allowResume: true));
             return true;
         }
 
@@ -433,13 +433,14 @@ internal sealed class AccountSession(AccountStorage storage)
         }
     }
 
-    private async Task RecoverAdd(NativeStore pending, NativeStore previous, string reason)
+    private async Task RecoverAdd(NativeStore pending, NativeStore previous, string reason, bool allowResume = false)
     {
         holdLogin = true;
         login = null;
         try
         {
-            await Restore(previous);
+            if (!allowResume || !await TryResume(previous))
+                await Restore(previous);
             message = reason + " Current account restored.";
             Log("Previous account restored after browser login.");
         }
@@ -449,6 +450,29 @@ internal sealed class AccountSession(AccountStorage storage)
             throw;
         }
         finally { storage.DiscardPending(pending); }
+    }
+
+    private async Task<bool> TryResume(NativeStore previous)
+    {
+        RequireOwner();
+        if (previous.Profile is not Guid expected || previous.SignedOut ||
+            !string.Equals(storage.Catalog.Active, previous.Folder, StringComparison.OrdinalIgnoreCase) ||
+            !WindowsFiles.FileExists(Path.Combine(storage.HytaleRoot, "account.dat")))
+            return false;
+        var resumed = await Native("resume", expected);
+        RequireOwner();
+        if (Value(resumed, "resumed").ValueKind != JsonValueKind.True || ReadProfile(resumed) != expected ||
+            !IsLoggedIn(resumed, expected: true) || !WindowsFiles.FileExists(Path.Combine(storage.HytaleRoot, "account.dat")))
+            return false;
+        // Preserve BeginAdd's snapshot instead of capturing after any late OAuth race.
+        storage.VerifyProfile(previous, expected, select: true, username: Field(resumed, "username"));
+        active = storage.Catalog.Stores.Single(saved => saved.Folder == previous.Folder);
+        verified = true;
+        holdLogin = false;
+        signInRecovery = null;
+        recoveryAccount = null;
+        readyRequest = RequestId();
+        return true;
     }
 
     private async Task Switch(NativeStore target)
@@ -620,17 +644,17 @@ internal sealed class AccountSession(AccountStorage storage)
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
 
-    private async Task<JsonElement> Native(string operation)
+    private async Task<JsonElement> Native(string operation, Guid? expected = null)
     {
         RequireOwner();
-        var result = await Request("session-result", operation);
+        var result = await Request("session-result", operation, expected: expected);
         if (!Succeeded(result)) throw new IOException("Hytale could not complete native session " + operation + ".");
         return result;
     }
 
-    private async Task<JsonElement> Request(string action, string? operation = null, int timeoutSeconds = 30)
+    private async Task<JsonElement> Request(string action, string? operation = null, int timeoutSeconds = 30, Guid? expected = null)
     {
-        var request = new SessionExchange(action, operation);
+        var request = new SessionExchange(action, operation, expected);
         CancellationToken cancellation;
         lock (gate)
         {
@@ -647,6 +671,7 @@ internal sealed class AccountSession(AccountStorage storage)
             {
                 exchange = null;
                 if (action == "ready") readyRequest = null;
+                if (!closing) Publish();
             }
         }
     }
@@ -676,12 +701,13 @@ internal sealed class AccountSession(AccountStorage storage)
     private static bool IsLoggedIn(JsonElement data, bool expected) => Value(data, "loggedIn").ValueKind == (expected ? JsonValueKind.True : JsonValueKind.False);
 }
 
-internal sealed class SessionExchange(string action, string? operation = null)
+internal sealed class SessionExchange(string action, string? operation = null, Guid? expected = null)
 {
     private readonly TaskCompletionSource<JsonElement> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public string Id { get; } = AccountSession.RequestId();
     public string Action => action;
     public string? Operation => operation;
+    public Guid? Expected => expected;
     public Task<JsonElement> Result => result.Task;
 
     public bool TryComplete(JsonElement response)

@@ -54,6 +54,8 @@ internal static class SessionChecks
         CheckLog();
         await CheckNativeVerification(releaseLock: true);
         await CheckNativeVerification(releaseLock: false);
+        await CheckCancelResume();
+        await CheckSwitchStatePublication();
     }
 
     private static async Task CheckNativeVerification(bool releaseLock)
@@ -153,6 +155,305 @@ internal static class SessionChecks
             Assert(Get<NativeStore>("login") is not null && storage.Catalog.Selected == pending.Folder,
                 "Add publishes a browser request and preserves the selected account.");
             Console.WriteLine("PASS native verification recovers from the first sharing error and accepts Add with the current request");
+        }
+        finally
+        {
+            lifetime.Cancel();
+            if (transition is not null) await transition;
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task CheckCancelResume()
+    {
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "hytale-resume-check-" + Guid.NewGuid().ToString("N"));
+        WindowsPermissions.CreatePrivateDirectory(root);
+        using var process = Process.GetCurrentProcess();
+        using var lifetime = new CancellationTokenSource();
+        Task? transition = null;
+        try
+        {
+            var storage = new AccountStorage(root);
+            var marker = Path.Combine(root, "account.dat");
+            WindowsFiles.Write(marker, [65], privateFile: true);
+            var initial = storage.CreatePending();
+            storage.Capture(initial);
+            var profile = Guid.NewGuid();
+            var primary = storage.CommitPending(initial, profile, "Primary");
+
+            var session = new AccountSession(storage);
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            var type = typeof(AccountSession);
+            void Set(string field, object? value) => type.GetField(field, fields)!.SetValue(session, value);
+            T Get<T>(string field) => (T)type.GetField(field, fields)!.GetValue(session)!;
+            var command = type.GetMethod("Command", fields)!.CreateDelegate<Func<JsonElement, Task<bool>>>(session);
+
+            Set("launcher", process);
+            Set("processLifetime", lifetime);
+            Set("active", primary);
+            Set("verified", true);
+            Set("holdLogin", false);
+            Set("readyRequest", AccountSession.RequestId());
+
+            async Task<SessionExchange> WaitExchange(string? previousId = null)
+            {
+                var deadline = Stopwatch.StartNew();
+                while (true)
+                {
+                    var current = Get<SessionExchange?>("exchange");
+                    if (current is not null && current.Id != previousId) return current;
+                    Assert(deadline.Elapsed < TimeSpan.FromSeconds(3), "Expected native session exchange was not published.");
+                    await Task.Delay(5);
+                }
+            }
+
+            // 1. Cancel fast-resume path: single resume exchange, no stop/load/run, snapshot untouched.
+            var beforeReady = Get<string>("readyRequest");
+            Assert(await command(Payload(new { action = "add", request = beforeReady })), "Start Add before cancel fast-resume.");
+            transition = Get<Task>("transition");
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            var pendingFast = Get<NativeStore>("login");
+            var snapshotPath = Path.Combine(storage.Folder(primary.Folder), "AppData", "Hytale", "account.dat");
+            Assert(WindowsFiles.Read(snapshotPath).SequenceEqual(new byte[] { 65 }), "BeginAdd captured the previous account snapshot.");
+
+            // Mutate live account.dat to prove TryResume does NOT overwrite BeginAdd's snapshot via Capture.
+            WindowsFiles.Write(marker, [66], privateFile: true);
+            Assert(await command(Payload(new { action = "cancel", loginRequest = pendingFast.Folder })), "Cancel triggers fast-resume recovery.");
+            transition = Get<Task>("transition");
+            var resumeEx = await WaitExchange();
+            Assert(resumeEx.Action == "session-result" && resumeEx.Operation == "resume" && resumeEx.Expected == profile,
+                "Cancel publishes a resume operation with the expected profile.");
+            Assert(await command(Payload(new { action = "session-result", request = resumeEx.Id, success = true, loggedIn = true, profile, username = "Primary", resumed = true })),
+                "Helper accepts fast-resume confirmation.");
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(Get<bool>("verified") && !Get<bool>("holdLogin") && Get<NativeStore?>("login") is null &&
+                Get<NativeStore>("active").Folder == primary.Folder && Get<string>("readyRequest") != beforeReady &&
+                !storage.IsPending(pendingFast) && !Directory.Exists(storage.Folder(pendingFast.Folder)) &&
+                WindowsFiles.Read(snapshotPath).SequenceEqual(new byte[] { 65 }),
+                "Fast resume verifies the current account in place, rotates readyRequest, discards pending, and preserves BeginAdd's snapshot.");
+
+            // 2. Cancel fallback when resume returns resumed = false (diverged profile) -> stop -> load -> run.
+            WindowsFiles.Write(marker, [67], privateFile: true);
+            Assert(await command(Payload(new { action = "add", request = Get<string>("readyRequest") })), "Start Add before fallback cancel.");
+            transition = Get<Task>("transition");
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            var pendingFallback = Get<NativeStore>("login");
+            // Restore snapshot bytes to [65] to observe Restore putting them back into live account.dat.
+            WindowsFiles.Write(snapshotPath, [65], privateFile: true);
+            WindowsFiles.Write(marker, [68], privateFile: true);
+
+            Assert(await command(Payload(new { action = "cancel", loginRequest = pendingFallback.Folder })), "Cancel begins recovery.");
+            transition = Get<Task>("transition");
+            var fallbackOps = new List<string>();
+            var ex = await WaitExchange();
+            fallbackOps.Add(ex.Operation!);
+            Assert(ex.Operation == "resume" && ex.Expected == profile, "Cancel first attempts resume.");
+            Assert(await command(Payload(new { action = "session-result", request = ex.Id, success = true, loggedIn = true, profile = Guid.NewGuid(), resumed = false })),
+                "Helper accepts resumed = false and falls back to full Restore.");
+            foreach (var op in new[] { "stop", "load", "run" })
+            {
+                ex = await WaitExchange(ex.Id);
+                fallbackOps.Add(ex.Operation!);
+                Assert(ex.Operation == op, $"Fallback Restore runs {op}.");
+                var payload = op == "stop"
+                    ? Payload(new { action = "session-result", request = ex.Id, success = true })
+                    : Payload(new { action = "session-result", request = ex.Id, success = true, loggedIn = true, profile, username = "Primary" });
+                Assert(await command(payload), $"Helper accepts fallback {op}.");
+            }
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(fallbackOps.SequenceEqual(["resume", "stop", "load", "run"]) &&
+                Get<bool>("verified") && !Get<bool>("holdLogin") && Get<NativeStore?>("login") is null &&
+                Get<NativeStore>("active").Folder == primary.Folder &&
+                WindowsFiles.Read(marker).SequenceEqual(new byte[] { 65 }) &&
+                !storage.IsPending(pendingFallback) && !Directory.Exists(storage.Folder(pendingFallback.Folder)),
+                "Diverged resume falls back to full stop/load/run Restore and restores the previous snapshot.");
+
+            // 3. FinishAdd failure never attempts resume and goes straight to Restore (stop -> load -> run).
+            Assert(await command(Payload(new { action = "add", request = Get<string>("readyRequest") })), "Start Add before FinishAdd failure.");
+            transition = Get<Task>("transition");
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            var pendingFail = Get<NativeStore>("login");
+            var finishFailOps = new List<string>();
+            SessionExchange stopEx;
+            using (var locked = File.Open(marker, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert(await command(Payload(new { action = "ready", loginRequest = pendingFail.Folder, profile = Guid.NewGuid(), username = "Other" })),
+                    "FinishAdd accepts browser login completion.");
+                transition = Get<Task>("transition");
+                stopEx = await WaitExchange();
+                finishFailOps.Add(stopEx.Operation!);
+                Assert(stopEx.Operation == "stop", "FinishAdd failure skips resume even when account.dat exists and goes straight to stop.");
+            }
+            Assert(await command(Payload(new { action = "session-result", request = stopEx.Id, success = true })), "Complete stop after FinishAdd failure.");
+            ex = stopEx;
+            foreach (var op in new[] { "load", "run" })
+            {
+                ex = await WaitExchange(ex.Id);
+                finishFailOps.Add(ex.Operation!);
+                Assert(ex.Operation == op, $"FinishAdd recovery runs {op}.");
+                Assert(await command(Payload(new { action = "session-result", request = ex.Id, success = true, loggedIn = true, profile, username = "Primary" })),
+                    $"Complete {op} after FinishAdd failure.");
+            }
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert(finishFailOps.SequenceEqual(["stop", "load", "run"]) &&
+                Get<bool>("verified") && !Get<bool>("holdLogin") && Get<NativeStore?>("login") is null &&
+                Get<NativeStore>("active").Folder == primary.Folder &&
+                !storage.IsPending(pendingFail) && !Directory.Exists(storage.Folder(pendingFail.Folder)),
+                "FinishAdd failure recovers via full Restore without attempting resume.");
+
+            Console.WriteLine("PASS cancel fast-resume, diverged fallback to Restore, and FinishAdd failure skipping resume");
+        }
+        finally
+        {
+            lifetime.Cancel();
+            if (transition is not null) await transition;
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static async Task CheckSwitchStatePublication()
+    {
+        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "hytale-publish-check-" + Guid.NewGuid().ToString("N"));
+        WindowsPermissions.CreatePrivateDirectory(root);
+        using var process = Process.GetCurrentProcess();
+        using var lifetime = new CancellationTokenSource();
+        Task? transition = null;
+        try
+        {
+            var storage = new AccountStorage(root);
+            var marker = Path.Combine(root, "account.dat");
+            WindowsFiles.Write(marker, [65], privateFile: true);
+            var firstPending = storage.CreatePending();
+            storage.Capture(firstPending);
+            var profileA = Guid.NewGuid();
+            var accountA = storage.CommitPending(firstPending, profileA, "Primary");
+
+            var secondPending = storage.CreatePending();
+            WindowsFiles.Write(marker, [66], privateFile: true);
+            storage.Capture(secondPending);
+            var profileB = Guid.NewGuid();
+            var accountB = storage.CommitPending(secondPending, profileB, "Secondary");
+            storage.Activate(accountA, restoreSnapshot: true);
+
+            var session = new AccountSession(storage);
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+            var type = typeof(AccountSession);
+            void Set(string field, object? value) => type.GetField(field, fields)!.SetValue(session, value);
+            T Get<T>(string field) => (T)type.GetField(field, fields)!.GetValue(session)!;
+            var command = type.GetMethod("Command", fields)!.CreateDelegate<Func<JsonElement, Task<bool>>>(session);
+            var publish = type.GetMethod("Publish", fields)!.CreateDelegate<Action>(session);
+            var requestMethod = type.GetMethod("Request", fields)!;
+
+            await using var bridge = new LocalAccountBridge(command);
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(5) };
+            async Task<JsonElement> ReadState()
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Get, bridge.Endpoint + "state");
+                req.Headers.Add("Origin", LocalAccountBridge.Origin);
+                req.Headers.Add("Authorization", "Bearer " + bridge.Capability);
+                using var res = await http.SendAsync(req);
+                res.EnsureSuccessStatusCode();
+                return JsonSerializer.Deserialize<JsonElement>(await res.Content.ReadAsStringAsync());
+            }
+
+            var initialReady = AccountSession.RequestId();
+            Set("bridge", bridge);
+            Set("launcher", process);
+            Set("processLifetime", lifetime);
+            Set("active", accountA);
+            Set("verified", true);
+            Set("holdLogin", false);
+            Set("readyRequest", initialReady);
+            publish();
+
+            var idle = await ReadState();
+            Assert(!idle.GetProperty("busy").GetBoolean() &&
+                idle.GetProperty("session").ValueKind == JsonValueKind.Null &&
+                idle.GetProperty("readyRequest").GetString() == initialReady,
+                "Idle published state exposes readyRequest with no active session exchange.");
+
+            // Simulate an active non-ready transition (e.g. Switch/Restore) around Request("session-result", "stop").
+            var dummyTransition = new TaskCompletionSource();
+            Set("transition", dummyTransition.Task);
+            Set("holdLogin", true);
+            var stopTask = (Task<JsonElement>)requestMethod.Invoke(session, ["session-result", "stop", 5, null])!;
+            var stopEx = Get<SessionExchange>("exchange");
+
+            var duringStop = await ReadState();
+            Assert(duringStop.GetProperty("busy").GetBoolean() &&
+                duringStop.GetProperty("holdLogin").GetBoolean() &&
+                duringStop.GetProperty("session").GetProperty("request").GetString() == stopEx.Id &&
+                duringStop.GetProperty("session").GetProperty("operation").GetString() == "stop" &&
+                duringStop.GetProperty("readyRequest").ValueKind == JsonValueKind.Null,
+                "During a switch stage, Publish exposes the session request and hides readyRequest.");
+
+            Assert(await command(Payload(new { action = "session-result", request = stopEx.Id, success = true })),
+                "Helper accepts stop completion.");
+            await stopTask;
+
+            // Immediately after Request() finally (the Capture/Activate I/O gap), session MUST already be null
+            // and readyRequest MUST remain null while transition is still active.
+            var duringGap = await ReadState();
+            Assert(duringGap.GetProperty("busy").GetBoolean() &&
+                duringGap.GetProperty("holdLogin").GetBoolean() &&
+                duringGap.GetProperty("session").ValueKind == JsonValueKind.Null &&
+                duringGap.GetProperty("readyRequest").ValueKind == JsonValueKind.Null,
+                "Request() finally immediately clears session in published state and keeps readyRequest hidden during I/O gaps.");
+
+            // Startup Request("ready") during an active transition MUST still publish its readyRequest nonce,
+            // and clear it immediately on completion.
+            var readyTask = (Task<JsonElement>)requestMethod.Invoke(session, ["ready", null, 5, null])!;
+            var readyEx = Get<SessionExchange>("exchange");
+            var duringStartupReady = await ReadState();
+            Assert(duringStartupReady.GetProperty("busy").GetBoolean() &&
+                duringStartupReady.GetProperty("readyRequest").GetString() == readyEx.Id,
+                "Startup Request(\"ready\") still publishes readyRequest while transition is active.");
+            Assert(await command(Payload(new { action = "ready", readyRequest = readyEx.Id, profile = profileA })),
+                "Helper accepts startup readiness.");
+            await readyTask;
+            var afterStartupReady = await ReadState();
+            Assert(afterStartupReady.GetProperty("readyRequest").ValueKind == JsonValueKind.Null,
+                "Startup Request(\"ready\") clears readyRequest in published state on completion.");
+
+            dummyTransition.SetResult();
+            Set("transition", null);
+            Set("holdLogin", false);
+            Set("readyRequest", initialReady);
+            publish();
+
+            // Full end-to-end Switch publishes null readyRequest throughout and restores a new readyRequest once idle.
+            Assert(await command(Payload(new { action = "select", request = initialReady, store = accountB.Folder })),
+                "Switch command accepted.");
+            transition = Get<Task>("transition");
+            string? prevId = null;
+            foreach (var op in new[] { "stop", "load", "run" })
+            {
+                var deadline = Stopwatch.StartNew();
+                SessionExchange? cur;
+                while ((cur = Get<SessionExchange?>("exchange")) is null || cur.Id == prevId)
+                {
+                    Assert(deadline.Elapsed < TimeSpan.FromSeconds(3), $"Expected {op} exchange.");
+                    await Task.Delay(5);
+                }
+                prevId = cur.Id;
+                var st = await ReadState();
+                Assert(st.GetProperty("readyRequest").ValueKind == JsonValueKind.Null,
+                    $"readyRequest stays hidden during switch {op}.");
+                var payload = op == "stop"
+                    ? Payload(new { action = "session-result", request = cur.Id, success = true })
+                    : Payload(new { action = "session-result", request = cur.Id, success = true, loggedIn = true, profile = profileB, username = "Secondary" });
+                Assert(await command(payload), $"Helper accepts switch {op}.");
+            }
+            await transition.WaitAsync(TimeSpan.FromSeconds(5));
+            var finalState = await ReadState();
+            Assert(!finalState.GetProperty("busy").GetBoolean() &&
+                finalState.GetProperty("session").ValueKind == JsonValueKind.Null &&
+                finalState.GetProperty("active").GetString() == accountB.Folder &&
+                finalState.GetProperty("readyRequest").ValueKind == JsonValueKind.String &&
+                finalState.GetProperty("readyRequest").GetString() != initialReady,
+                "Completed switch publishes idle state with rotated readyRequest.");
+
+            Console.WriteLine("PASS Request() finally immediately publishes cleared session and hides readyRequest across switch I/O gaps");
         }
         finally
         {
