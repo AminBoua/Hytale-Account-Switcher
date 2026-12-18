@@ -150,6 +150,7 @@ internal static class LauncherImageChecks
     internal static async Task Run()
     {
         Adapter(Check);
+        CheckV3FrontendContract();
         UpdateOrdering();
         await CheckPrivateImage();
     }
@@ -164,21 +165,60 @@ internal static class LauncherImageChecks
     {
         var original = File.ReadAllBytes(path);
         var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(original));
-        var v3 = hash == "50EDEE4EC1463179E2496FFFF38B42EFFA76CEB5F91FF152773BDE82BF77605E";
+        var v3 = hash is "50EDEE4EC1463179E2496FFFF38B42EFFA76CEB5F91FF152773BDE82BF77605E"
+            or "9E85B7C274EC3E4E03F3BD2FCB72CCA1540CA054A1C6939C58A5A18053318C9B";
         Check(v3 || hash == "C1A18F1F73B3A09DC6F403D258698574FF88653C0559EA0F6A23C90065779DD3", "Expected a verified official regression image");
         var patched = LauncherImage.Patch(original, 65535, Capability);
         var text = Encoding.Latin1.GetString(patched);
         Check(patched.Length == original.Length && text.Contains(PlayGate) &&
             text.Contains(Bootstrap.Replace("49152", "65535")), "Official image retains its size and receives the gated bootstrap");
-        Check(text.Contains("<html data-v3 lang=\"en\">") == v3, "Only the verified v3 image selects the v3 bridge and retains its language");
-        var changed = (byte[])original.Clone();
-        changed[^1] ^= 1;
+        Check(text.Contains("<html data-v3 lang=\"en\">") == v3, "Only verified v3 images select the v3 bridge and retain their language");
         if (v3)
         {
-            try { LauncherImage.Patch(changed, 49152, Capability); throw new Exception("Unknown v3 image was accepted"); }
-            catch (IOException error) { Check(error.Message == "Updated launcher frontend account interface changed.", "Unknown v3 image fails closed"); }
+            var originalText = Encoding.Latin1.GetString(original);
+            foreach (var needle in new[] { LauncherImage.V3HelperTail, "(3368857785," })
+            {
+                var changed = (byte[])original.Clone();
+                var at = originalText.IndexOf(needle, StringComparison.Ordinal);
+                Check(at > 0, "Expected v3 marker in official image: " + needle);
+                changed[at] ^= 1;
+                try { LauncherImage.Patch(changed, 49152, Capability); throw new Exception("Modified v3 image was accepted: " + needle); }
+                catch (IOException error) { Check(error.Message == "Updated launcher frontend account interface changed.", "Modified v3 image fails closed: " + needle); }
+            }
         }
         Console.WriteLine("PASS static official image " + hash + (v3 ? " (Wails v3)" : " (legacy)"));
+    }
+
+    private static void CheckV3FrontendContract()
+    {
+        const string tail = "synthetic-v3-helper-tail};";
+        var helperBody = "function helper(){" + new string('a', 64) + "}" + tail;
+        var helperBytes = Encoding.Latin1.GetBytes(helperBody);
+        var helperHash = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(helperBytes));
+        var payload = string.Join('\0', LauncherImage.V3Hooks) + "\0" + helperBody;
+        var bytes = Encoding.Latin1.GetBytes(payload);
+        Check(LauncherImage.HasVerifiedV3Frontend(bytes, payload, tail, helperBytes.Length, helperHash),
+            "Verified v3 helper chunk, dispatcher, and binding IDs are accepted");
+        foreach (var hook in LauncherImage.V3Hooks)
+        {
+            var broken = (byte[])bytes.Clone();
+            var at = payload.IndexOf(hook, StringComparison.Ordinal);
+            broken[at] ^= 1;
+            Check(!LauncherImage.HasVerifiedV3Frontend(broken, Encoding.Latin1.GetString(broken), tail, helperBytes.Length, helperHash),
+                "Missing v3 hook fails closed: " + hook);
+        }
+        var alteredHelper = (byte[])bytes.Clone();
+        var helperStart = payload.IndexOf(helperBody, StringComparison.Ordinal);
+        alteredHelper[helperStart + 10] ^= 1;
+        Check(!LauncherImage.HasVerifiedV3Frontend(alteredHelper, Encoding.Latin1.GetString(alteredHelper), tail, helperBytes.Length, helperHash),
+            "Altered byte inside v3 helper bundle fails closed");
+        var duplicateTail = payload + "\0" + tail;
+        Check(!LauncherImage.HasVerifiedV3Frontend(Encoding.Latin1.GetBytes(duplicateTail), duplicateTail, tail, helperBytes.Length, helperHash),
+            "Ambiguous duplicate v3 helper tail fails closed");
+        var truncated = Encoding.Latin1.GetBytes(string.Join('\0', LauncherImage.V3Hooks) + "\0" + tail);
+        Check(!LauncherImage.HasVerifiedV3Frontend(truncated, Encoding.Latin1.GetString(truncated), tail, helperBytes.Length, helperHash),
+            "Truncated v3 helper chunk fails closed");
+        Console.WriteLine("PASS structural Wails v3 frontend contract verification");
     }
 
     private static async Task CheckPrivateImage()

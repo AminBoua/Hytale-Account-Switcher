@@ -17,6 +17,12 @@ internal static class LauncherImage
     private const string UpdateImage = "launcher-update.exe";
     private const string UpdateJournal = "launcher-update.json";
     private const string Executable = "hytale-launcher.exe";
+    internal const string V3HelperAsset = "assets/_plugin-vue_export-helper-DV7EPh4D.js";
+    internal const string V3HelperTail = "jl as u,Rt as ut,lc as v,P as vt,Z as w,re as wt,ec as x,T as xt,Qs as y,Xt as yt,ca as z,ce as zt};";
+    private const int V3HelperLength = 85459;
+    private const string V3HelperHash = "5d9a0718ca5f8ecc342227244e16bdda1d8bb77b2bb2624bd6fd9dfa141c2a23";
+    internal static readonly string[] V3Hooks = [V3HelperAsset, "window._wails.dispatchWailsEvent",
+        "(3368857785,", "(1620947387)", "(610529274)", "(1936072634)", "(2849768493)", "(3574846720)"];
 
     private sealed record SourceImage(byte[] Bytes, string Hash, DateOnly? Date);
     internal sealed record UpdateRecord(string ImageHash, string BaseHash);
@@ -219,8 +225,8 @@ internal static class LauncherImage
             capability.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_')))
             throw new IOException("Invalid bridge bootstrap.");
         var text = Encoding.Latin1.GetString(original);
-        // This build removed the legacy globals; its shared frontend helper exports are verified against these exact bytes.
-        var v3 = Hash(original) == "50edee4ec1463179e2496ffff38b42effa76ceb5f91ff152773bde82bf77605e";
+        // Wails v3 removed legacy window.go globals; verify the exact runtime helper bundle, dispatcher, and binding IDs.
+        var v3 = HasVerifiedV3Frontend(original, text);
         if (!v3)
             foreach (var hook in new[] { "window.go.account.Service.CheckNetworkMode", "window.go.account.Service.GenerateOauthURL",
                 "window.go.account.Service.IsUserLoggedIn", "window.go.account.Service.LogoutUser", "window.go.account.Service.HasValidSession" })
@@ -255,5 +261,16 @@ internal static class LauncherImage
         patched.AsSpan(start, end - start).Fill((byte)' ');
         Encoding.Latin1.GetBytes(html).CopyTo(patched, start);
         return patched;
+    }
+
+    internal static bool HasVerifiedV3Frontend(byte[] original, string text,
+        string helperTail = V3HelperTail, int helperLength = V3HelperLength, string helperHash = V3HelperHash)
+    {
+        if (!V3Hooks.All(hook => text.Contains(hook, StringComparison.Ordinal))) return false;
+        var tailAt = text.IndexOf(helperTail, StringComparison.Ordinal);
+        if (tailAt < 0 || text.LastIndexOf(helperTail, StringComparison.Ordinal) != tailAt) return false;
+        var end = tailAt + helperTail.Length;
+        return end >= helperLength &&
+            Convert.ToHexStringLower(SHA256.HashData(original.AsSpan(end - helperLength, helperLength))) == helperHash;
     }
 }
